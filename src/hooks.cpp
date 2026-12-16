@@ -169,11 +169,12 @@ static bool HookVT(void** vt, int idx, void* detour, void** orig, const char* na
     return HookTarget(vt[idx], detour, orig, name);
 }
 
-static void ApplyHooks()
+static bool ApplyHooks()
 {
     std::lock_guard<std::recursive_mutex> lk(g_installMutex);
     MH_STATUS s = MH_ApplyQueued();
     if (s != MH_OK) Log("MH_ApplyQueued failed: %s", MH_StatusToString(s));
+    return s == MH_OK;
 }
 
 // ============================================================================
@@ -943,6 +944,7 @@ static std::atomic<bool> g_vidOn{false};   // set (release) after g_vidLuid / g_
 static std::atomic<bool> g_hybOn{false};   // stage 2d runs for the device g_vidLuid (set after g_vidLuid)
 static const char* g_hybOffReason = "no D3D12 device yet";
 static std::atomic<bool> g_shOn{false};    // stage 2e runs for the device g_vidLuid
+static std::atomic<bool> g_shHooksReady{false}; // never redirect while hooks are only queued
 static const char* g_shOffReason = "no D3D12 device yet";
 static LUID g_vidLuid = {};                // the device the fixes run for (2c and/or 2d)
 static const char* g_vidOffReason = "no D3D12 device yet"; // for the stats line while g_vidOn is false
@@ -1765,18 +1767,24 @@ struct ShCtx {                                         // guarded by g_shMutex
     HANDLE ev = nullptr;
     std::vector<FixAlloc> allocs;
     bool tried = false;
+    bool signalPending = false; // a submitted copy still needs a fence before allocator reuse
 };
 static ShCtx g_sh;
 static uint64_t g_shValue = 0;                         // last value signaled on g_sh.fence (g_shMutex)
 
 static bool ShDevice(ID3D12Device* d)
 {
-    return g_shOn.load(std::memory_order_acquire) && SameLuid(d->GetAdapterLuid(), g_vidLuid);
+    return g_shHooksReady.load(std::memory_order_acquire) && g_shOn.load(std::memory_order_acquire)
+        && SameLuid(d->GetAdapterLuid(), g_vidLuid);
 }
+
+// Only the creating thread may see a candidate until Map and QueryInterface succeed.
+static thread_local ShHeap* t_shProbe = nullptr;
 
 // The ShHeap whose vheap range holds va; nullptr if none.
 static inline ShHeap* FindSh(uint64_t va)
 {
+    if (t_shProbe && va && va == t_shProbe->vaLo) return t_shProbe;
     const ShTable* t = g_shTable.load(std::memory_order_acquire);
     if (!t || !va) return nullptr;
     for (int i = 0; i < t->n; ++i)
@@ -1792,15 +1800,11 @@ static bool IsShVheap(const ID3D12Heap* heap)
     return false;
 }
 
-static void PublishShTable(ShHeap* add, ShHeap* remove = nullptr) // caller holds g_shTableMutex
+static void PublishShTable(ShHeap* add) // caller holds g_shTableMutex and checked capacity
 {
     const ShTable* cur = g_shTable.load(std::memory_order_relaxed);
-    ShTable* t = new ShTable();
-    t->n = 0;
-    if (cur)
-        for (int i = 0; i < cur->n; ++i)
-            if (cur->h[i] != remove) t->h[t->n++] = cur->h[i];
-    if (add && t->n < kMaxShHeaps) t->h[t->n++] = add;
+    ShTable* t = cur ? new ShTable(*cur) : new ShTable();
+    t->h[t->n++] = add;
     g_shTable.store(t, std::memory_order_release);
 }
 
@@ -1827,6 +1831,7 @@ static bool ShEnsureCtx(ID3D12Device* d)
         if (c.list) c.list->Release();
         if (c.fence) c.fence->Release();
         if (c.cq) c.cq->Release();
+        if (c.ev) { CloseHandle(c.ev); c.ev = nullptr; }
         c.list = nullptr; c.fence = nullptr; c.cq = nullptr;
         return false;
     }
@@ -1839,10 +1844,24 @@ static bool ShEnsureCtx(ID3D12Device* d)
     return true;
 }
 
+// The auto-reset event can still fire for a previous wait that timed out.
+static bool ShWaitForFence(ShCtx& c, uint64_t want)
+{
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    if (FAILED(c.fence->SetEventOnCompletion(want, c.ev))) return false;
+    for (;;) {
+        const uint64_t done = c.fence->GetCompletedValue();
+        if (done >= want) return done != UINT64_MAX;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline || WaitForSingleObject(c.ev, DWORD(deadline - now)) != WAIT_OBJECT_0) return false;
+    }
+}
+
 // Index of an allocator the GPU is done with (grows the pool or waits); -1 on failure (caller holds g_shMutex).
 static int ShAcquireAlloc(ShCtx& c, bool block = true)
 {
     const uint64_t done = c.fence->GetCompletedValue();
+    if (done == UINT64_MAX) return -1;
     size_t oldest = 0;
     for (size_t i = 0; i < c.allocs.size(); ++i) {
         if (c.allocs[i].fence <= done) return (int)i;
@@ -1856,10 +1875,7 @@ static int ShAcquireAlloc(ShCtx& c, bool block = true)
         }
     }
     if (!block) return -1;
-    const uint64_t want = c.allocs[oldest].fence;
-    if (SUCCEEDED(c.fence->SetEventOnCompletion(want, c.ev)) && c.fence->GetCompletedValue() < want)
-        WaitForSingleObject(c.ev, 5000);
-    return c.fence->GetCompletedValue() >= want ? (int)oldest : -1;
+    return ShWaitForFence(c, c.allocs[oldest].fence) ? (int)oldest : -1;
 }
 
 static void ShStartStream();
@@ -1916,19 +1932,15 @@ static bool TryShadowHeap(ID3D12Device* d, const D3D12_HEAP_DESC* hd, REFIID rii
         hr = PlaceRaw(d, h->vheap, 0, &wd, D3D12_RESOURCE_STATE_COMMON, &h->dst);
     }
     if (d3) d3->Release();
-    bool published = false;
     if (SUCCEEDED(hr)) {
         h->vaLo = h->dst->GetGPUVirtualAddress();
-        h->pages.resize(size / 4096);
-        ResetWriteWatch(h->shadow, size);
-        h->id = g_shHeaps.fetch_add(1, std::memory_order_relaxed) + 1;
-        PublishShTable(h);
-        published = true;
         // Self-test: our Map hook must answer for the vheap buffer with exactly the shadow pointer.
         void* mp = nullptr;
+        t_shProbe = h;
         const HRESULT mh = h->dst->Map(0, nullptr, &mp);
         const bool mok = SUCCEEDED(mh) && mp == h->shadow;
         if (SUCCEEDED(mh)) h->dst->Unmap(0, nullptr);
+        t_shProbe = nullptr;
         if (!mok) {
             step = "Map self-test";
             hr = E_FAIL;
@@ -1943,17 +1955,18 @@ static bool TryShadowHeap(ID3D12Device* d, const D3D12_HEAP_DESC* hd, REFIID rii
     if (FAILED(hr)) {
         g_shFailed.fetch_add(1, std::memory_order_relaxed);
         Log("shadow: UPLOAD heap %.2f MB failed at '%s' (0x%08lx); it is created as without stage 2e", MB(size), step, hr);
-        if (published) PublishShTable(nullptr, h); // h itself is leaked: a reader may still hold the old table
         if (h->dst) h->dst->Release();
         if (h->vheap) h->vheap->Release();
         if (h->src) h->src->Release();
         if (h->sheap) h->sheap->Release();
-        if (!published) {
-            if (h->shadow) VirtualFree(h->shadow, 0, MEM_RELEASE); // nothing was ever mapped into it
-            delete h;
-        }
+        if (h->shadow) VirtualFree(h->shadow, 0, MEM_RELEASE);
+        delete h;
         return false;
     }
+    h->pages.resize(size / 4096);
+    ResetWriteWatch(h->shadow, size);
+    h->id = g_shHeaps.fetch_add(1, std::memory_order_relaxed) + 1;
+    PublishShTable(h);
     g_shLiveBytes.fetch_add(size, std::memory_order_relaxed);
     h->src->SetName(L"egpu_fix shadow source (whole heap)");
     h->dst->SetName(L"egpu_fix shadow target (whole heap)");
@@ -1993,6 +2006,50 @@ static std::atomic<uint64_t> g_shBgSkipAlloc{0}, g_shBgSkipFlight{0}, g_shBgSkip
 static std::atomic<bool> g_shStop{false};
 static std::atomic<uint64_t> g_shEclHotBytes{0}, g_shEclColdBytes{0}; // ECL-scan dirty bytes in hot / cold heaps
 
+// A failed Close poisons the list. Retry the captured ranges with fresh recording
+// objects before the game submission, without a second write-watch reset.
+static HRESULT ShRecordCopies(ShCtx& c, FixAlloc& fa, const std::vector<ShRg>& rgs)
+{
+    for (int attempt = 0; ; ++attempt) {
+        HRESULT hr = fa.alloc->Reset();
+        if (SUCCEEDED(hr)) {
+            hr = c.list ? c.list->Reset(fa.alloc, nullptr)
+                        : c.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, fa.alloc, nullptr, IID_PPV_ARGS(&c.list));
+        }
+        if (SUCCEEDED(hr)) {
+            for (const ShRg& r : rgs) c.list->CopyBufferRegion(r.h->dst, r.lo, r.h->src, r.lo, r.hi - r.lo);
+            D3D12_RESOURCE_BARRIER ab = {}; // our whole-heap dst aliases the game's placed buffers
+            ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            c.list->ResourceBarrier(1, &ab);
+            hr = c.list->Close();
+        }
+        if (SUCCEEDED(hr)) return hr;
+        if (c.list) { c.list->Release(); c.list = nullptr; }
+        if (attempt || FAILED(c.dev->GetDeviceRemovedReason())) return hr;
+        Log("shadow: copy recording failed (0x%08lx), retrying before submission", hr);
+        ID3D12CommandAllocator* replacement = nullptr;
+        if (SUCCEEDED(c.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&replacement)))) {
+            fa.alloc->Release();
+            fa.alloc = replacement;
+        }
+    }
+}
+
+// ExecuteCommandLists already ran. Retry only the signal, never resubmit or reset
+// the allocator until the queue has accepted its fence value.
+static HRESULT ShSignal(ShCtx& c)
+{
+    const uint64_t v = g_shValue + 1;
+    HRESULT hr = c.cq->Signal(c.fence, v);
+    if (FAILED(hr) && SUCCEEDED(c.dev->GetDeviceRemovedReason())) {
+        Log("shadow: copy Signal failed (0x%08lx), retrying", hr);
+        hr = c.cq->Signal(c.fence, v);
+    }
+    c.signalPending = FAILED(hr);
+    if (SUCCEEDED(hr)) g_shValue = v;
+    return hr;
+}
+
 // Copies what the CPU wrote since the last flush (caller holds g_shMutex). background: called by the
 // stream thread: scans only heaps that had dirty pages at their last scan, never blocks, skips the round
 // when the COPY queue is behind or too little is dirty. The ECL path (background false) scans every heap
@@ -2002,6 +2059,7 @@ static void ShFlush(bool background)
     ShCtx& c = g_sh;
     const ShTable* t = g_shTable.load(std::memory_order_acquire);
     if (!t || !c.cq) return;
+    if (c.signalPending && FAILED(ShSignal(c))) return;
     const int64_t t0 = Qpc();
     const uint64_t gap = (uint64_t)g_cfg.shadowMergeKB << 10;
     std::atomic<uint64_t>& gwwTicks = background ? g_shBgCpuTicks : g_shGwwTicks;
@@ -2057,31 +2115,22 @@ static void ShFlush(bool background)
     if (!background) gwwTicks.fetch_add((uint64_t)(Qpc() - t0), std::memory_order_relaxed);
     if (g_cfg.shadowNoCopy) rgs.clear(); // negative test: VRAM stays stale
     if (!rgs.empty()) {
-        bool ok = false;
         FixAlloc& fa = c.allocs[ai];
         ++t_inFix;
-        HRESULT hr = fa.alloc->Reset();
-        if (SUCCEEDED(hr)) hr = c.list->Reset(fa.alloc, nullptr);
-        if (SUCCEEDED(hr)) {
-            for (const ShRg& r : rgs) c.list->CopyBufferRegion(r.h->dst, r.lo, r.h->src, r.lo, r.hi - r.lo);
-            D3D12_RESOURCE_BARRIER ab = {}; // our whole-heap dst aliases the game's placed buffers
-            ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-            c.list->ResourceBarrier(1, &ab);
-            hr = c.list->Close();
-            if (SUCCEEDED(hr)) {
-                ID3D12CommandList* cl = c.list;
-                c.cq->ExecuteCommandLists(1, &cl);
-                const uint64_t v = g_shValue + 1;
-                hr = c.cq->Signal(c.fence, v);
-                if (SUCCEEDED(hr)) { g_shValue = v; fa.fence = v; ok = true; }
-            }
+        HRESULT hr = ShRecordCopies(c, fa, rgs);
+        const bool recorded = SUCCEEDED(hr);
+        if (recorded) {
+            ID3D12CommandList* cl = c.list;
+            c.cq->ExecuteCommandLists(1, &cl);
+            fa.fence = g_shValue + 1;
+            hr = ShSignal(c);
         }
         --t_inFix;
         if (FAILED(hr)) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 5) Log("shadow: copy submission failed (0x%08lx)", hr);
         }
-        if (ok) {
+        if (SUCCEEDED(hr)) {
             uint64_t cb = 0;
             for (const ShRg& r : rgs) cb += r.hi - r.lo;
             if (!background) g_shSyncsCopy.fetch_add(1, std::memory_order_relaxed);
@@ -2091,7 +2140,7 @@ static void ShFlush(bool background)
             g_shCopyBytes.fetch_add(cb, std::memory_order_relaxed);
         } else {
             g_shCopyFail.fetch_add(1, std::memory_order_relaxed);
-            for (const ShRg& r : rgs) r.h->needFull = true; // try everything again at the next flush
+            if (!recorded) for (const ShRg& r : rgs) r.h->needFull = true;
         }
     }
     if (background) g_shBgCpuTicks.fetch_add((uint64_t)(Qpc() - t0), std::memory_order_relaxed);
@@ -2121,8 +2170,12 @@ static void ShadowSync(ID3D12CommandQueue* q)
     if (c.fence->GetCompletedValue() < g_shValue) {
         const HRESULT hr = q->Wait(c.fence, g_shValue);
         g_shWaits.fetch_add(1, std::memory_order_relaxed);
-        if (FAILED(hr) && g_shWaitFail.fetch_add(1, std::memory_order_relaxed) < 5)
-            Log("shadow: Queue::Wait failed (0x%08lx): the game may read stale VRAM data", hr);
+        if (FAILED(hr)) {
+            const bool ready = ShWaitForFence(c, g_shValue);
+            if (g_shWaitFail.fetch_add(1, std::memory_order_relaxed) < 5)
+                Log("shadow: Queue::Wait failed (0x%08lx): %s", hr,
+                    ready ? "CPU wait recovered" : "CPU wait failed, the game may read stale VRAM data");
+        }
     }
 }
 
@@ -2719,7 +2772,7 @@ template <int V> struct ResHooks {
     static inline PFN_GetHeapProps oGhp;
     static HRESULT STDMETHODCALLTYPE Map(ID3D12Resource* r, UINT sub, const D3D12_RANGE* rr, void** pp)
     {
-        if (g_shTable.load(std::memory_order_relaxed)) {
+        if (t_shProbe || g_shTable.load(std::memory_order_relaxed)) {
             const uint64_t va = r->GetGPUVirtualAddress();
             if (ShHeap* h = FindSh(va)) {
                 if (pp) *pp = h->shadow + (va - h->vaLo);
@@ -2737,6 +2790,7 @@ template <int V> struct ResHooks {
     }
     static void STDMETHODCALLTYPE Unmap(ID3D12Resource* r, UINT sub, const D3D12_RANGE* rr)
     {
+        if (t_shProbe && r == t_shProbe->dst) return;
         if (g_shTable.load(std::memory_order_relaxed) && FindSh(r->GetGPUVirtualAddress())) return;
         oUnmap(r, sub, rr);
     }
@@ -2781,13 +2835,6 @@ template <int V> static bool InstallResVT(void** vt, void** ref)
 
 // Stage 2e: hooks before the game's first Map, from temporary objects: an UPLOAD buffer, a placed
 // DEFAULT buffer (may be another class) and a heap (caller holds g_installMutex; hooks are queued).
-static void ShHooksFailed()
-{
-    g_shOn.store(false, std::memory_order_release);
-    g_shOffReason = "Map/Unmap hooks could not be installed";
-    Log("shadow: stage 2e OFF: the Map/Unmap hooks could not be installed");
-}
-
 static bool InstallShadowHooks(ID3D12Device* dev)
 {
     bool ok = false;
@@ -2846,7 +2893,7 @@ struct QueueStats {
     std::atomic<uint64_t> ecl{0}, lists{0};         // game submissions
     std::atomic<uint64_t> eclDxgi{0}, listsDxgi{0}; // DXGI's own, inside Present
     uint64_t snapEcl = 0, snapLists = 0, snapEclDxgi = 0, snapListsDxgi = 0;
-    int shDev = -1;           // stage 2e: 1 = queue of the shadow device, 0 = other device, -1 = not known yet
+    std::atomic<int> shDev{-1}; // stage 2e: 1 = shadow device, 0 = other device, -1 = unknown
     FixQueue* fix = nullptr;  // stage 2a, guarded by g_fixMutex
     bool fixFailed = false;
 };
@@ -3370,11 +3417,11 @@ template <int V> struct QueueHooks {
             oECL(q, n, l);
         if (game) AddTime(g_apiTime[AT_ECL], Qpc() - t0);
     }
-    static void Install(void** vt, const char* typeName)
+    static bool Install(void** vt, const char* typeName)
     {
         char name[96];
         sprintf_s(name, "Queue(%s)::ExecuteCommandLists", typeName);
-        HookVT(vt, g_vtbl.Queue_ExecuteCommandLists, (void*)&ECL, (void**)&oECL, name);
+        return HookVT(vt, g_vtbl.Queue_ExecuteCommandLists, (void*)&ECL, (void**)&oECL, name);
     }
 };
 
@@ -4299,20 +4346,35 @@ static void CheckListVtable(ID3D12GraphicsCommandList* cl)
 // Temporary queues and command lists, only to reach their vtables and hook
 // ExecuteCommandLists and the command list methods (caller holds g_installMutex;
 // hooks are queued, not enabled yet, so these creations are not recorded).
-static void InstallQueueAndListHooks(ID3D12Device* dev, bool lists = true)
+static bool InstallQueueAndListHooks(ID3D12Device* dev, bool lists = true)
 {
     static const D3D12_COMMAND_LIST_TYPE kQueueTypes[] = {
         D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY };
+    static constexpr bool (*installers[])(void**, const char*) = {
+        &QueueHooks<0>::Install, &QueueHooks<1>::Install, &QueueHooks<2>::Install };
+    void* targets[3] = {};
+    bool covered = true;
     for (int i = 0; i < 3; ++i) {
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = kQueueTypes[i];
         ID3D12CommandQueue* q = nullptr;
         HRESULT hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q));
-        if (FAILED(hr) || !q) { Log("  temp %s queue failed: 0x%08lx", ListTypeName(qd.Type), hr); continue; }
-        InstallForType<QueueHooks>(i, *reinterpret_cast<void***>(q), ListTypeName(qd.Type));
+        if (FAILED(hr) || !q) {
+            Log("  temp %s queue failed: 0x%08lx", ListTypeName(qd.Type), hr);
+            covered = false;
+            continue;
+        }
+        void** vt = *reinterpret_cast<void***>(q);
+        // Different queue types often share one ECL implementation. Only a successful
+        // ECL hook from this loop counts as coverage of that target.
+        void* target = vt[g_vtbl.Queue_ExecuteCommandLists];
+        if (std::find(targets, targets + i, target) == targets + i) {
+            if (installers[i](vt, ListTypeName(qd.Type))) targets[i] = target;
+            else covered = false;
+        }
         q->Release();
     }
-    if (!lists) return;
+    if (!lists) return covered;
     static const D3D12_COMMAND_LIST_TYPE kListTypes[] = {
         D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
         D3D12_COMMAND_LIST_TYPE_BUNDLE };
@@ -4333,6 +4395,23 @@ static void InstallQueueAndListHooks(ID3D12Device* dev, bool lists = true)
             cl->Release();
         }
         if (alloc) alloc->Release();
+    }
+    return covered;
+}
+
+static void FinishDeviceHooks(ID3D12Device* dev, bool lists)
+{
+    const bool queues = (!lists && !g_cfg.shadowHeaps) || InstallQueueAndListHooks(dev, lists);
+    const bool mapping = !g_cfg.shadowHeaps || InstallShadowHooks(dev);
+    const bool applied = ApplyHooks();
+    if (!g_cfg.shadowHeaps) return;
+    if (queues && mapping && applied) {
+        g_shHooksReady.store(true, std::memory_order_release);
+    } else {
+        g_shOffReason = !queues ? "ExecuteCommandLists hooks unavailable" :
+                        !mapping ? "Map/Unmap hooks unavailable" : "hook activation failed";
+        g_shOn.store(false, std::memory_order_release);
+        Log("shadow: stage 2e OFF: %s", g_shOffReason);
     }
 }
 
@@ -4375,12 +4454,8 @@ static void InstallDeviceHooks(ID3D12Device* dev)
                 HookVT(v10, g_vtbl.Device10_CreatePlacedResource2, (void*)&Hook_CPR2, (void**)&o_CPR2, "Device10::CreatePlacedResource2");
                 m10->Release();
             }
-            InstallQueueAndListHooks(dev);
-        } else if (g_cfg.shadowHeaps) {
-            InstallQueueAndListHooks(dev, false); // stage 2e needs ExecuteCommandLists only
         }
-        if (g_cfg.shadowHeaps && !InstallShadowHooks(dev)) ShHooksFailed();
-        ApplyHooks();
+        FinishDeviceHooks(dev, g_cfg.hybridHeaps);
         Log("device hooks installed");
         return;
     }
@@ -4412,9 +4487,7 @@ static void InstallDeviceHooks(ID3D12Device* dev)
         HookVT(v10, g_vtbl.Device10_CreatePlacedResource2, (void*)&Hook_CPR2, (void**)&o_CPR2, "Device10::CreatePlacedResource2");
         d10->Release();
     }
-    InstallQueueAndListHooks(dev);
-    if (g_cfg.shadowHeaps && !InstallShadowHooks(dev)) ShHooksFailed();
-    ApplyHooks();
+    FinishDeviceHooks(dev, true);
     Log("device hooks installed");
 }
 

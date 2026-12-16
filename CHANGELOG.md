@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.1 (2026-12-16)
+
+- Disable ShadowHeaps if the required command queue hooks cannot be installed or activated.
+  The existing fallback remains available.
+- Free the temporary memory when a shadow heap fails its self-test or final setup.
+- Retry a transient copy recording or fence signal failure before the game submits the frame.
+  If the game queue cannot wait on the copy fence, the CPU waits for up to five seconds.
+- Added a regression test for memory growth after repeated shadow heap failures.
+
 ## v0.2.0 (2026-11-13)
 
 - New default fix, "stage 2e" (`[Fix] ShadowHeaps=1`): the game's `UPLOAD` heaps are created as `DEFAULT` heaps

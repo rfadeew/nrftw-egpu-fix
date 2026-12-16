@@ -14,6 +14,7 @@ $base = Get-Content (Join-Path $PSScriptRoot "egpu_fix.dev.ini")
 $runs = @(
     @{ n = "m0_release";      e = "pass"; a = "";      o = @{ Measure = 0; VidmemHeaps = 1; HybridHeaps = 0; ShadowHeaps = 1 }; g = "CreateHeap -> shadow" },
     @{ n = "m0_shadow_fail";  e = "pass"; a = "";      o = @{ Measure = 0; VidmemHeaps = 1; HybridHeaps = 0; ShadowHeaps = 1; ShadowTestFail = 1 }; g = "CreateHeap -> CPU-visible VRAM" },
+    @{ n = "m0_shadow_leak";  e = "pass"; a = "shadowleak"; o = @{ Measure = 0; VidmemHeaps = 0; HybridHeaps = 0; ShadowHeaps = 1; ShadowTestFail = 1 }; g = "failed at 'TEST: ShadowTestFail=1'" },
     @{ n = "m1_shadow_fail";  e = "pass"; a = "";      o = @{ Measure = 1; VidmemHeaps = 1; HybridHeaps = 0; ShadowHeaps = 1; ShadowTestFail = 1 }; g = "CreateHeap -> CPU-visible VRAM" },
     @{ n = "m0_vid";          e = "pass"; a = "";      o = @{ Measure = 0; VidmemHeaps = 1; HybridHeaps = 0; ShadowHeaps = 0 } },
     @{ n = "m0_nofix";        e = "pass"; a = "";      o = @{ Measure = 0; VidmemHeaps = 0; HybridHeaps = 0; ShadowHeaps = 0 } },

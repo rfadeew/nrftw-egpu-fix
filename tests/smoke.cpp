@@ -22,10 +22,12 @@
 //            repaired with HybridCheck=1 (Measure=1).
 // Usage: smoke.exe [phase1 frames] [phase2 frames] [phase3 frames] [phase4 frames] [break]
 //        "break" skips one VB write in phase 3 (negative test: must FAIL).
+//        "shadowleak" runs only the ShadowTestFail fallback memory check.
 //        [Fix] HybridTestNoCopy=1 in the ini is the stage 2d negative test (must FAIL).
 // Exit code 0 = all checks passed.
 // Check build\egpu_proxy.log afterwards.
 #include <windows.h>
+#include <psapi.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -34,6 +36,7 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "psapi.lib")
 
 // Agility SDK like the game (1.618): with build\D3D12\D3D12Core.dll present (copy it from
 // <game>\D3D12\) phase 4 uses tight-aligned buffers (D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT,
@@ -259,6 +262,34 @@ static bool RunProbe(int argc, wchar_t** argv, IDXGIAdapter1* ad, ID3D12Device* 
     return true;
 }
 
+// ShadowTestFail=1, VidmemHeaps=0. Ignore startup allocations, then allow for driver noise.
+// Retaining every failed shadow would increase private commit by 128 MiB after warmup.
+static int CheckShadowLeak(ID3D12Device* dev)
+{
+    D3D12_HEAP_DESC hd = {};
+    hd.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    hd.SizeInBytes = 16ull << 20;
+    long long baseline = 0, current = 0;
+    for (int i = 1; i <= 10; ++i) {
+        ID3D12Heap* heap = nullptr;
+        CHECK(dev->CreateHeap(&hd, IID_PPV_ARGS(&heap)));
+        heap->Release();
+        if (i != 2 && i != 10) continue;
+        PROCESS_MEMORY_COUNTERS_EX pm = {};
+        if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm))) {
+            printf("SMOKE FAILED: GetProcessMemoryInfo error %lu\n", GetLastError());
+            return 1;
+        }
+        current = (long long)pm.PrivateUsage;
+        if (i == 2) baseline = current;
+    }
+    const long long growth = current - baseline;
+    const bool ok = growth <= (64ll << 20);
+    printf("SMOKE %s: shadow fallback private commit growth %.2f MiB\n", ok ? "PASSED" : "FAILED", growth / 1048576.0);
+    return ok ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     wchar_t dll[MAX_PATH];
@@ -276,6 +307,8 @@ int wmain(int argc, wchar_t** argv)
     printf("adapter: %ls\n", add.Description);
     ID3D12Device* dev = nullptr;
     CHECK(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)));
+    for (int i = 1; i < argc; ++i)
+        if (_wcsicmp(argv[i], L"shadowleak") == 0) return CheckShadowLeak(dev);
 
     D3D12_COMMAND_QUEUE_DESC qd = { D3D12_COMMAND_LIST_TYPE_DIRECT };
     ID3D12CommandQueue* q = nullptr;

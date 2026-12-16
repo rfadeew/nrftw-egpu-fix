@@ -1,5 +1,5 @@
-<!-- Tag: v0.2.0 | Title: No Rest for the Wicked eGPU Fix v0.2.0 | Set as the latest release -->
-<!-- Attach: dist/No-Rest-for-the-Wicked-eGPU-Fix-v0.2.0.zip. SHA-256 below match this zip; rerun package.bat and update them if it is rebuilt. -->
+<!-- Tag: v0.2.1 | Title: No Rest for the Wicked eGPU Fix v0.2.1 | Set as the latest release -->
+<!-- Attach: dist/No-Rest-for-the-Wicked-eGPU-Fix-v0.2.1.zip. Update the SHA-256 checksums after rebuilding. -->
 
 **Performance fix for NVIDIA eGPUs without Resizable BAR** (Thunderbolt / USB4). Please read the limitations
 below and report your results.
@@ -12,15 +12,19 @@ GPU spends most of the frame waiting. This `version.dll` proxy creates those hea
 system memory for the CPU to write to, and copies only the changed pages to VRAM before the GPU uses them. The GPU
 then reads everything from its own VRAM. Game files are not modified.
 
-## What is new in v0.2.0
+## What changed in v0.2.1
 
-- New default fix (`ShadowHeaps=1`): VRAM heaps with a write-watched system-memory shadow. It no longer depends on
-  the small BAR1 window, so it keeps working in long sessions when the game's heap pool grows.
-- The v0.1.0 fix (BAR1 window) stays as the fallback for heaps the new fix cannot take. `ShadowHeaps=0` gives the
-  v0.1.0 behaviour.
-- Costs: about 300-350 MB more system RAM, and a known aliasing risk (see below).
+- Fixed a rendering issue when the mod cannot intercept `ExecuteCommandLists`. ShadowHeaps now stays off
+  if a required queue hook is missing. The existing fallback can still run.
+- Fixed a memory leak when a shadow heap fails its self-test or final setup.
+- The mod now retries a failed copy recording or fence signal once before submitting the frame.
+  If the queue wait fails, the CPU waits for the copy for up to five seconds.
 
-## Results (test system)
+**Upgrading from v0.2.0?** Close the game and replace only `version.dll`. Keep your existing `egpu_fix.ini`.
+
+Tested with the D3D12 smoke suite on an RTX 5070 Ti. This patch has not been tested in-game.
+
+## Results from v0.2.0 (test system)
 
 - Laptop with an i7-12700H and a Thunderbolt 4 port.
 - eGPU: RTX 5070 Ti, 16 GB, BAR1 256 MiB, no ReBAR.
@@ -37,7 +41,7 @@ changed data over Thunderbolt (bandwidth-bound, about 2.2–2.8 GB/s).
 
 ## Install
 
-1. Download `No-Rest-for-the-Wicked-eGPU-Fix-v0.2.0.zip` below.
+1. Download `No-Rest-for-the-Wicked-eGPU-Fix-v0.2.1.zip` below.
 2. Copy `version.dll` and `egpu_fix.ini` into the game folder (Steam → right-click the game → *Manage* →
    *Browse local files*).
 3. Start the game. `egpu_proxy.log` in the game folder should contain `shadow: stage 2e ON` and `shadow: UPLOAD heap` lines.
@@ -86,8 +90,8 @@ that log.
 ## Checksums (SHA-256)
 
 ```
-154cadf2de20306c36d9f31e233830733f504de02d8ef399f8200473a85b111a  No-Rest-for-the-Wicked-eGPU-Fix-v0.2.0.zip
-97a72d887b3e8300bcbb07388f839dc545bf51ed9e4e6c9e806b4746b7c70ce2  version.dll
+508f1513970b34bb775eaedb4f3fb2246d62feb6990ea275a2dbc77a6ff371bc  No-Rest-for-the-Wicked-eGPU-Fix-v0.2.1.zip
+05f4182f98cc0695858115fa12bc8de6fb38240a7b9ebb2428042f3d8b8b54ab  version.dll
 ```
 
 MIT License. Uses [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-clause). Not affiliated with Moon

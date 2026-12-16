@@ -1,4 +1,4 @@
-No Rest for the Wicked eGPU Fix - v0.2.0
+No Rest for the Wicked eGPU Fix - v0.2.1
 ========================================
 
 Speeds up No Rest for the Wicked on NVIDIA eGPUs without Resizable BAR

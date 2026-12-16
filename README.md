@@ -41,12 +41,14 @@ Your numbers will differ. Remaining frame time at that spot with v0.2.0: about 1
 
 ## Install
 
-1. Download `No-Rest-for-the-Wicked-eGPU-Fix-v0.2.0.zip` from the
+1. Download `No-Rest-for-the-Wicked-eGPU-Fix-v0.2.1.zip` from the
    [Releases](../../releases) page.
 2. Open the game folder. In Steam: right-click the game → *Manage* → *Browse local files*. It is the folder that
    contains `NoRestForTheWicked.exe`.
 3. Copy `version.dll` and `egpu_fix.ini` from the zip into that folder.
 4. Start the game normally.
+
+Upgrading from v0.2.0? Close the game and replace only `version.dll`. You can keep your existing `egpu_fix.ini`.
 
 To check that it works, open `egpu_proxy.log` in the game folder (it appears after the first start). Look for:
 
